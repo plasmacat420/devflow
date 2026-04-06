@@ -1,0 +1,16 @@
+# render.yaml — auto-deploy to Render
+# Service name must match: {PROJECT_NAME}-api
+# Backend lives in backend/ subdirectory
+services:
+  - type: web
+    name: {PROJECT_NAME}-api
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install -e "."
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: CORS_ORIGINS
+        value: '["https://plasmacat420.github.io"]'
+      - key: PYTHON_VERSION
+        value: "3.11.0"

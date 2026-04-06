@@ -1,88 +1,95 @@
-"""Stage 4 — Auto-Fixer: sends errors back to Claude Code and retries."""
+"""
+DevFlow Surgical Fixer — sends targeted, specific fix prompts to Claude Code.
+Never sends vague "fix it" instructions. Every fix is surgical.
+"""
 
 from pathlib import Path
 
 from loguru import logger
-from openai import AsyncOpenAI
 
-from orchestrator.prompts.fix_prompt import build_fix_system_prompt, build_fix_user_prompt
-from orchestrator.stages.builder import run_claude_code
-from orchestrator.stages.validator import ValidationResult
+from orchestrator.stages.validator import ValidationResult, validate_project
 
-
-def build_fix_prompt(validation_result: ValidationResult) -> str:
-    """Build a targeted fix prompt from failed validation checks."""
-    lines = [
-        "Fix the following issues in this project.",
-        "Do not change anything that is already passing.\n",
-    ]
-    for failure in validation_result.failed:
-        lines.append(f"FAILED CHECK: {failure['check']}")
-        lines.append(f"ERROR: {failure['error']}")
-        lines.append(f"FIXABLE: {failure['fixable']}\n")
-    return "\n".join(lines)
-
-
-async def generate_ai_fix_prompt(
-    validation_result: ValidationResult,
-    client: AsyncOpenAI,
-) -> str:
-    """Use GPT-4o to generate a smarter, more targeted fix prompt."""
-    system = build_fix_system_prompt()
-    user = build_fix_user_prompt(validation_result.failed)
-
-    response = await client.chat.completions.create(
-        model="gpt-4o",
-        messages=[
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
-        temperature=0.2,
-        max_tokens=2048,
-    )
-    return response.choices[0].message.content or build_fix_prompt(validation_result)
+MAX_FIX_ATTEMPTS = 3
 
 
 async def attempt_fix(
     project_dir: Path,
     validation_result: ValidationResult,
     attempt: int,
-    client: AsyncOpenAI,
+    claude_runner,
     log_callback,
-    base_dir: Path | None = None,
-    timeout_seconds: int = 900,
-) -> bool:
+) -> ValidationResult:
     """
-    Generate a fix prompt and run Claude Code to apply fixes.
-    Returns True if Claude Code exits with code 0.
-    Max 3 attempts tracked by pipeline.py.
+    Build a surgical fix prompt from specific failures.
+    Run Claude Code with that prompt.
+    Re-validate and return new result.
     """
-    logger.info(f"Auto-fix attempt {attempt} — {len(validation_result.failed)} failures")
+    if attempt >= MAX_FIX_ATTEMPTS:
+        await log_callback(f"Max fix attempts ({MAX_FIX_ATTEMPTS}) reached. Manual review needed.")
+        return validation_result
 
-    # Use AI-generated fix prompt for smarter fixes
-    try:
-        fix_prompt = await generate_ai_fix_prompt(validation_result, client)
-    except Exception as e:
-        logger.warning(f"GPT-4o fix prompt failed ({e}), using template")
-        fix_prompt = build_fix_prompt(validation_result)
+    failed_checks = validation_result.failed
+    if not failed_checks:
+        return validation_result
 
-    logger.debug(f"Fix prompt ({len(fix_prompt)} chars):\n{fix_prompt[:500]}")
-
-    # Use project_dir.parent as base_dir if not provided
-    effective_base = base_dir or project_dir.parent
-    project_name = project_dir.name
-
-    result = await run_claude_code(
-        project_name=project_name,
-        prompt=fix_prompt,
-        base_dir=effective_base,
-        log_callback=log_callback,
-        timeout_seconds=timeout_seconds,
+    await log_callback(
+        f"Fix attempt {attempt + 1}/{MAX_FIX_ATTEMPTS} — fixing {len(failed_checks)} issues"
     )
 
-    if result["success"]:
-        logger.info(f"Fix attempt {attempt} completed successfully")
-    else:
-        logger.warning(f"Fix attempt {attempt} failed (exit {result['exit_code']})")
+    fix_prompt = _build_surgical_fix_prompt(failed_checks, project_dir)
 
-    return result["success"]
+    result = await claude_runner(
+        project_dir=project_dir,
+        prompt=fix_prompt,
+        log_callback=log_callback,
+        timeout=600,  # 10 min for fixes — shorter than full build
+    )
+
+    if not result["success"]:
+        logger.warning(f"Claude Code fix exited with error: {result.get('exit_code')}")
+        await log_callback(f"Claude Code fix exited with error: {result.get('exit_code')}")
+
+    # Re-validate after fix
+    new_result = await validate_project(project_dir)
+
+    fixed_count = len(failed_checks) - len(new_result.failed)
+    await log_callback(f"Fixed {fixed_count}/{len(failed_checks)} issues")
+
+    return new_result
+
+
+def _build_surgical_fix_prompt(failed_checks: list, project_dir: Path) -> str:
+    """
+    Build a targeted fix prompt. Each check has a specific fix_hint.
+    Group fixes by file to minimise Claude Code operations.
+    """
+    project_name = project_dir.name
+
+    lines = [
+        f"You are fixing specific issues in an existing project: {project_name}",
+        "Fix ONLY the issues listed below. Do not change anything that is already working.",
+        "Make the minimum change necessary to fix each issue.",
+        "",
+        "ISSUES TO FIX:",
+        "",
+    ]
+
+    for i, check in enumerate(failed_checks, 1):
+        lines.append(f"Issue {i}: [{check.name}]")
+        lines.append(f"Problem: {check.error}")
+        lines.append(f"Fix: {check.fix_hint}")
+        lines.append("")
+
+    lines.extend(
+        [
+            "After fixing all issues:",
+            "1. Run: python -m pytest --tb=short -q (backend/ or root)",
+            "2. Run: python -m ruff check . (backend/ or root)",
+            "3. If frontend/ exists: cd frontend && npm run build",
+            "4. Report what you fixed and confirm all checks now pass.",
+            "",
+            "IMPORTANT: Do not refactor, rename, or reorganize anything not related to these fixes.",
+        ]
+    )
+
+    return "\n".join(lines)

@@ -9,11 +9,11 @@ from pathlib import Path
 from loguru import logger
 from openai import AsyncOpenAI
 
-from orchestrator.stages.builder import run_claude_code
+from orchestrator.stages.builder import prepare_project_directory, run_claude_code
 from orchestrator.stages.capture import capture_demo
 from orchestrator.stages.deployer import deploy_project
 from orchestrator.stages.fixer import attempt_fix
-from orchestrator.stages.idea_engine import generate_claude_code_prompt, pick_next_project
+from orchestrator.stages.idea_engine import pick_next_project
 from orchestrator.stages.poster import generate_post, save_post_draft
 from orchestrator.stages.validator import validate_project
 
@@ -96,7 +96,7 @@ class DevFlowPipeline:
 
         # --- Stage 3 + 4: Validate + Fix loop ---
         await self._run_validate_fix_loop(run)
-        if run.status == "failed":
+        if run.status in ("failed", "needs_review"):
             await self._finish(run)
             return
 
@@ -116,8 +116,11 @@ class DevFlowPipeline:
     # -------------------------------------------------------------------------
 
     async def _stage_idea(self, run: PipelineRun):
-        spec = await pick_next_project(self._openai, self.config.GITHUB_TOKEN or None)
-        spec["claude_code_prompt"] = await generate_claude_code_prompt(spec, self._openai)
+        spec = await pick_next_project(
+            client=self._openai,
+            log_callback=lambda msg: self._log_and_broadcast(run, msg),
+            github_token=self.config.GITHUB_TOKEN or None,
+        )
         run.project_spec = spec
         run.project_name = spec["name"]
         await self.db.save_run(run)
@@ -125,12 +128,13 @@ class DevFlowPipeline:
 
     async def _stage_build(self, run: PipelineRun):
         base_dir = Path(self.config.PROJECTS_BASE_DIR)
+        project_dir = await prepare_project_directory(base_dir, run.project_name)
+
         result = await run_claude_code(
-            project_name=run.project_name,
+            project_dir=project_dir,
             prompt=run.project_spec["claude_code_prompt"],
-            base_dir=base_dir,
             log_callback=lambda line: self._log_and_broadcast(run, line),
-            timeout_seconds=self.config.CLAUDE_TIMEOUT_SECONDS,
+            timeout=self.config.CLAUDE_TIMEOUT_SECONDS,
         )
         if not result["success"]:
             raise RuntimeError(
@@ -139,12 +143,14 @@ class DevFlowPipeline:
         return result
 
     async def _run_validate_fix_loop(self, run: PipelineRun):
-        """Run validation and auto-fix loop (max MAX_FIX_ATTEMPTS retries)."""
+        """Inject templates, run validation, auto-fix loop (max MAX_FIX_ATTEMPTS)."""
         project_dir = Path(self.config.PROJECTS_BASE_DIR) / run.project_name
         max_attempts = self.config.MAX_FIX_ATTEMPTS
 
+        # Inject known-good deployment templates before first validation
+        await self._inject_deployment_templates(project_dir, run.project_name)
+
         for attempt in range(max_attempts + 1):
-            # Validate
             run.stage_statuses["validate"] = StageStatus.RUNNING
             await self._broadcast_stage_update(run, "validate", StageStatus.RUNNING)
 
@@ -153,10 +159,9 @@ class DevFlowPipeline:
             if validation.success:
                 run.stage_statuses["validate"] = StageStatus.SUCCESS
                 await self._broadcast_stage_update(run, "validate", StageStatus.SUCCESS)
-                self._log(run, f"Validation passed ({len(validation.passed)} checks)")
+                self._log(run, f"Validation passed ({len(validation.passed)}/12 checks)")
                 return
 
-            # Validation failed
             summary = validation.summary()
             self._log(run, summary, level="warning")
 
@@ -165,27 +170,52 @@ class DevFlowPipeline:
                 await self._broadcast_stage_update(run, "validate", StageStatus.FAILED)
                 self._log(
                     run,
-                    f"Validation failed after {max_attempts} fix attempts — marking for manual review",
+                    f"Validation failed after {max_attempts} fix attempts — needs manual review",
                     level="error",
                 )
                 run.status = "needs_review"
                 await self.db.save_run(run)
                 return
 
-            # Auto-fix
             self._log(run, f"Auto-fix attempt {attempt + 1}/{max_attempts}...")
-            fixed = await attempt_fix(
+            validation = await attempt_fix(
                 project_dir=project_dir,
                 validation_result=validation,
-                attempt=attempt + 1,
-                client=self._openai,
+                attempt=attempt,
+                claude_runner=run_claude_code,
                 log_callback=lambda line: self._log_and_broadcast(run, line),
-                base_dir=Path(self.config.PROJECTS_BASE_DIR),
-                timeout_seconds=900,
             )
 
-            if not fixed:
-                self._log(run, f"Fix attempt {attempt + 1} did not complete cleanly", "warning")
+    async def _inject_deployment_templates(self, project_dir: Path, project_name: str):
+        """
+        Before validation, inject known-good deployment templates for any missing files.
+        This reduces fix loop iterations significantly.
+        Does NOT overwrite files that already exist.
+        """
+        templates_dir = Path(__file__).parent.parent / "config" / "templates"
+        if not templates_dir.exists():
+            return
+
+        def apply_template(template_path: Path, output_path: Path):
+            if output_path.exists() or not template_path.exists():
+                return
+            content = template_path.read_text(encoding="utf-8")
+            content = content.replace("{PROJECT_NAME}", project_name)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_text(content, encoding="utf-8")
+            logger.info(f"Injected template: {output_path.relative_to(project_dir)}")
+
+        apply_template(
+            templates_dir / "render.yaml.template",
+            project_dir / "render.yaml",
+        )
+        workflows_dir = project_dir / ".github" / "workflows"
+        apply_template(templates_dir / "ci.yml.template", workflows_dir / "ci.yml")
+        apply_template(templates_dir / "pages.yml.template", workflows_dir / "pages.yml")
+        apply_template(
+            templates_dir / "docker-publish.yml.template",
+            workflows_dir / "docker-publish.yml",
+        )
 
     async def _stage_deploy(self, run: PipelineRun):
         project_dir = Path(self.config.PROJECTS_BASE_DIR) / run.project_name
@@ -193,9 +223,7 @@ class DevFlowPipeline:
         topics = spec.get("stack", []) + ["python", "open-source"]
         topics = [t.lower().replace(" ", "-")[:35] for t in topics[:20]]
 
-        secrets = {
-            "RENDER_API_KEY": self.config.RENDER_API_KEY,
-        }
+        secrets = {"RENDER_API_KEY": self.config.RENDER_API_KEY}
         if self.config.GITHUB_TOKEN:
             secrets["GH_TOKEN"] = self.config.GITHUB_TOKEN
 
@@ -228,7 +256,6 @@ class DevFlowPipeline:
         return result
 
     async def _stage_post(self, run: PipelineRun):
-        # Find screenshot from capture stage
         captures_dir = Path(self.config.CAPTURES_DIR)
         screenshot = captures_dir / f"{run.project_name}_screenshot.png"
         screenshot_path = str(screenshot) if screenshot.exists() else None
@@ -257,7 +284,9 @@ class DevFlowPipeline:
         try:
             result = await stage_fn(run)
             run.stage_statuses[stage_name] = StageStatus.SUCCESS
-            await self._broadcast_stage_update(run, stage_name, StageStatus.SUCCESS, result=result)
+            await self._broadcast_stage_update(
+                run, stage_name, StageStatus.SUCCESS, result=result
+            )
             self._log(run, f"Stage {stage_name} complete")
         except Exception as e:
             run.stage_statuses[stage_name] = StageStatus.FAILED
@@ -278,7 +307,10 @@ class DevFlowPipeline:
         await self.broadcast({"type": "pipeline_complete", "run": run.to_dict()})
         logger.info(f"Pipeline {run.id} finished: {run.status}")
 
-    def _log(self, run: PipelineRun, message: str, level: str = "info"):
+    def _log(self, run: PipelineRun | None, message: str, level: str = "info"):
+        if run is None:
+            getattr(logger, level, logger.info)(message)
+            return
         entry = {"timestamp": _now(), "level": level, "message": message}
         run.logs.append(entry)
         asyncio.create_task(self.broadcast({"type": "log", "run_id": run.id, "entry": entry}))

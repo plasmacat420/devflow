@@ -1,135 +1,233 @@
-"""Stage 1 — Idea Engine: picks the next best project to build."""
+"""
+DevFlow Idea Engine — picks the next project using real market signals.
+Scans GitHub trending, HN Show HN posts, and your existing portfolio.
+"""
 
 import json
-import re
+from datetime import datetime, timezone
 
 import httpx
 from loguru import logger
 from openai import AsyncOpenAI
 
 from orchestrator.knowledge.portfolio import OWNER
-from orchestrator.prompts.idea_prompt import build_idea_system_prompt, build_idea_user_prompt
-
-
-async def fetch_github_repos(username: str, github_token: str | None = None) -> list[str]:
-    """Fetch public repo names for a GitHub user."""
-    headers = {"Accept": "application/vnd.github+json"}
-    if github_token:
-        headers["Authorization"] = f"token {github_token}"
-
-    repos = []
-    page = 1
-    async with httpx.AsyncClient() as client:
-        while True:
-            resp = await client.get(
-                f"https://api.github.com/users/{username}/repos",
-                headers=headers,
-                params={"per_page": 100, "page": page, "sort": "updated"},
-                timeout=15,
-            )
-            if resp.status_code != 200:
-                logger.warning(f"GitHub API returned {resp.status_code}")
-                break
-            data = resp.json()
-            if not data:
-                break
-            repos.extend(r["name"] for r in data)
-            if len(data) < 100:
-                break
-            page += 1
-
-    logger.info(f"Fetched {len(repos)} repos for {username}")
-    return repos
-
-
-def _extract_json(text: str) -> dict:
-    """Extract JSON from GPT response, handling markdown code fences."""
-    # Strip markdown fences if present
-    clean = re.sub(r"```(?:json)?\s*", "", text).strip().rstrip("```").strip()
-    return json.loads(clean)
 
 
 async def pick_next_project(
     client: AsyncOpenAI,
+    log_callback=None,
     github_token: str | None = None,
 ) -> dict:
     """
-    1. Fetch actual repo list from GitHub
-    2. Cross-reference with GAPS list
+    1. Scan market signals
+    2. Analyse portfolio gaps
     3. Ask GPT-4o to pick the best next project
-    4. Return full project spec including claude_code_prompt
+    4. Generate full project spec + Claude Code prompt
     """
-    username = OWNER["github_username"]
-    github_repos = await fetch_github_repos(username, github_token)
+    if log_callback:
+        await log_callback("Scanning market signals...")
 
-    system_prompt = build_idea_system_prompt()
-    user_prompt = build_idea_user_prompt(github_repos)
+    signals = await _gather_market_signals(github_token=github_token)
 
-    logger.info("Asking GPT-4o to pick next project...")
-    response = await client.chat.completions.create(
-        model="gpt-4o",
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        temperature=0.7,
-        max_tokens=4096,
-        response_format={"type": "json_object"},
-    )
+    if log_callback:
+        await log_callback(
+            f"Gathered {len(signals['github_trending'])} GitHub trends, "
+            f"{len(signals['hn_posts'])} HN posts"
+        )
 
-    raw = response.choices[0].message.content or "{}"
-    spec = _extract_json(raw)
+    spec = await _generate_project_spec(client, signals)
 
-    # Validate required fields
-    required = ["name", "title", "description", "why", "stack", "category", "claude_code_prompt"]
-    missing = [f for f in required if f not in spec]
-    if missing:
-        raise ValueError(f"Idea engine response missing fields: {missing}")
+    if log_callback:
+        await log_callback(f"Selected project: {spec.get('title', spec.get('name', '?'))}")
 
-    spec.setdefault("estimated_hours", 2.0)
-    logger.info(f"Selected project: {spec['title']} ({spec['name']})")
+    prompt = await _generate_claude_code_prompt(client, spec)
+    spec["claude_code_prompt"] = prompt
+
     return spec
 
 
-async def generate_claude_code_prompt(spec: dict, client: AsyncOpenAI) -> str:
-    """
-    Refine and expand the claude_code_prompt from the spec.
-    If the prompt is already detailed (>1000 chars), return as-is.
-    Otherwise, ask GPT-4o to expand it.
-    """
-    existing_prompt = spec.get("claude_code_prompt", "")
-    if len(existing_prompt) > 1000:
-        return existing_prompt
+async def _gather_market_signals(github_token: str | None = None) -> dict:
+    """Gather real market signals from public APIs."""
+    signals: dict = {
+        "github_trending": [],
+        "hn_posts": [],
+        "date": datetime.now(timezone.utc).isoformat(),
+    }
 
-    # Prompt is too thin — ask GPT-4o to expand it
+    headers: dict = {"Accept": "application/vnd.github.v3+json"}
+    if github_token:
+        headers["Authorization"] = f"token {github_token}"
+
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        # GitHub trending AI repos
+        try:
+            resp = await client.get(
+                "https://api.github.com/search/repositories",
+                params={
+                    "q": "topic:ai topic:llm created:>2025-01-01",
+                    "sort": "stars",
+                    "order": "desc",
+                    "per_page": 10,
+                },
+                headers=headers,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                signals["github_trending"] = [
+                    {
+                        "name": r["name"],
+                        "description": r.get("description", ""),
+                        "stars": r["stargazers_count"],
+                        "topics": r.get("topics", []),
+                    }
+                    for r in data.get("items", [])
+                ]
+        except Exception as e:
+            logger.debug(f"GitHub signals failed: {e}")
+
+        # Hacker News Show HN posts
+        try:
+            resp = await client.get(
+                "https://hacker-news.firebaseio.com/v0/showstories.json"
+            )
+            if resp.status_code == 200:
+                story_ids = resp.json()[:20]
+                for sid in story_ids[:5]:
+                    try:
+                        story = await client.get(
+                            f"https://hacker-news.firebaseio.com/v0/item/{sid}.json"
+                        )
+                        if story.status_code == 200:
+                            s = story.json()
+                            if s and s.get("title"):
+                                signals["hn_posts"].append(
+                                    {
+                                        "title": s.get("title", ""),
+                                        "score": s.get("score", 0),
+                                        "url": s.get("url", ""),
+                                    }
+                                )
+                    except Exception:
+                        pass
+        except Exception as e:
+            logger.debug(f"HN signals failed: {e}")
+
+    logger.info(
+        f"Market signals: {len(signals['github_trending'])} GitHub repos, "
+        f"{len(signals['hn_posts'])} HN posts"
+    )
+    return signals
+
+
+async def _generate_project_spec(client: AsyncOpenAI, signals: dict) -> dict:
+    """Use GPT-4o to pick the best next project."""
+    existing_names = [p["name"] for p in OWNER["existing_projects"]]
+
+    prompt = f"""You are a senior engineering advisor helping {OWNER['name']} choose their next open-source project.
+
+## Their existing projects (DO NOT suggest these):
+{json.dumps(existing_names, indent=2)}
+
+## Their skills:
+{json.dumps(OWNER['skills'], indent=2)}
+
+## Market signals (what's trending right now):
+
+GitHub trending AI repos:
+{json.dumps(signals['github_trending'][:5], indent=2)}
+
+Hacker News Show HN (what builders are shipping):
+{json.dumps(signals['hn_posts'][:5], indent=2)}
+
+## Your task:
+Pick ONE project to build next. It must be:
+1. A real gap in the market — something people actually need, not a toy demo
+2. Production-grade — complex engineering, deep architecture, real use cases
+3. Buildable in 1-2 days with Claude Code — scoped appropriately
+4. Different from existing projects — no overlap in core functionality
+5. Impressive to a founding engineer hiring manager at an AI startup
+6. Has a clear live demo that works without API keys (or with free tier keys)
+
+Return ONLY a JSON object:
+{{
+  "name": "kebab-case-repo-name",
+  "title": "Human Readable Title",
+  "description": "One sentence description",
+  "why_now": "Why this gap exists and why now is the right time",
+  "core_features": ["feature 1", "feature 2", "feature 3"],
+  "stack": ["Python", "FastAPI", "React"],
+  "category": "AI Agents|Infrastructure|Full-Stack|DevTools|Data|Voice|Security",
+  "demo_hook": "What a visitor can do in the live demo in 30 seconds",
+  "estimated_hours": 16,
+  "linkedin_angle": "The one-line hook for the LinkedIn post"
+}}"""
+
+    response = await client.chat.completions.create(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": prompt}],
+        response_format={"type": "json_object"},
+        temperature=0.7,
+    )
+
+    spec = json.loads(response.choices[0].message.content)
+    logger.info(f"Idea engine picked: {spec.get('title', spec.get('name', '?'))}")
+    return spec
+
+
+async def _generate_claude_code_prompt(client: AsyncOpenAI, spec: dict) -> str:
+    """Generate a complete, self-contained Claude Code prompt."""
+    project_name = spec["name"]
+
+    system = """You generate complete, self-contained Claude Code prompts for building production-grade software.
+The prompt must be detailed enough that Claude Code can build the entire project without any clarification.
+The project must pass all these checks when complete:
+- pytest passes with >70% coverage
+- ruff check passes
+- render.yaml exists at root with healthCheckPath: /health and service name ending in -api
+- .github/workflows/ has ci.yml, docker-publish.yml, pages.yml
+- pages.yml sets VITE_API_URL=https://{project-name}-api.onrender.com
+- Dockerfile in backend/ (or root if flat structure)
+- /health endpoint returns 200
+- README.md > 500 chars with badges
+- .env.example exists
+- .gitignore covers .env, __pycache__, node_modules
+- npm run build succeeds if frontend exists"""
+
+    user = f"""Generate a complete Claude Code prompt for this project:
+
+Name: {project_name}
+Title: {spec.get('title', project_name)}
+Description: {spec.get('description', '')}
+Stack: {spec.get('stack', [])}
+Core features: {spec.get('core_features', [])}
+Demo hook: {spec.get('demo_hook', '')}
+
+GitHub username: plasmacat420
+Frontend URL: https://plasmacat420.github.io/{project_name}
+Backend URL: https://{project_name}-api.onrender.com
+
+The prompt must include:
+1. Complete file structure with every file listed
+2. Implementation details for every component
+3. Sample/seed data so the demo works immediately
+4. render.yaml (correct format — rootDir: backend, healthCheckPath: /health, name: {project_name}-api)
+5. All 3 GitHub Actions workflows (ci.yml, docker-publish.yml, pages.yml with VITE_API_URL set)
+6. Full README.md specification with badges
+7. Test specifications
+8. Post-build validation commands
+
+Make the prompt comprehensive. This will be executed autonomously by Claude Code."""
+
     response = await client.chat.completions.create(
         model="gpt-4o",
         messages=[
-            {
-                "role": "system",
-                "content": (
-                    "You are writing a detailed Claude Code prompt to build a complete project. "
-                    "The prompt must be self-contained — Claude Code should build the entire project "
-                    "with no clarification needed. Include full file structure, implementation, "
-                    "render.yaml, GitHub Actions (ci.yml, docker-publish.yml, pages.yml), "
-                    "Dockerfile, README with badges, .env.example, and pytest tests."
-                ),
-            },
-            {
-                "role": "user",
-                "content": (
-                    f"Expand this into a complete Claude Code prompt for project '{spec['name']}':\n\n"
-                    f"Description: {spec.get('description', '')}\n"
-                    f"Stack: {', '.join(spec.get('stack', []))}\n"
-                    f"Category: {spec.get('category', '')}\n\n"
-                    f"Existing prompt (expand this):\n{existing_prompt}"
-                ),
-            },
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
         ],
-        temperature=0.4,
-        max_tokens=8192,
+        max_tokens=4000,
+        temperature=0.3,
     )
 
-    expanded = response.choices[0].message.content or existing_prompt
-    logger.info(f"Claude Code prompt: {len(expanded)} chars")
-    return expanded
+    prompt = response.choices[0].message.content or ""
+    logger.info(f"Claude Code prompt generated: {len(prompt)} chars")
+    return prompt

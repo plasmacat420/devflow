@@ -21,7 +21,7 @@ async def test_github_repo_creation(tmp_project_dir):
         )
 
     assert url == "https://github.com/plasmacat420/test-repo"
-    call_args = mock_cmd.call_args[0][0]  # First positional arg (the cmd list)
+    call_args = mock_cmd.call_args[0][0]
     assert "gh" in call_args
     assert "repo" in call_args
     assert "create" in call_args
@@ -31,11 +31,9 @@ async def test_github_repo_creation(tmp_project_dir):
 @pytest.mark.asyncio
 async def test_render_deploy_payload():
     """Render API must receive the correct service creation payload."""
-
     from orchestrator.utils.render import RenderClient
 
     client = RenderClient(api_key="test-key")
-
     captured_payload = {}
 
     async def mock_post(url, **kwargs):
@@ -43,7 +41,10 @@ async def test_render_deploy_payload():
         resp = MagicMock()
         resp.status_code = 201
         resp.json.return_value = {
-            "service": {"id": "svc-123", "serviceDetails": {"url": "https://test-api.onrender.com"}}
+            "service": {
+                "id": "svc-123",
+                "serviceDetails": {"url": "https://test-api.onrender.com"},
+            }
         }
         return resp
 
@@ -72,11 +73,7 @@ async def test_poll_until_live_success():
     """poll_until_live should return True when /health returns 200."""
     from orchestrator.utils.render import poll_until_live
 
-    call_count = 0
-
     async def mock_get(url, **kwargs):
-        nonlocal call_count
-        call_count += 1
         resp = MagicMock()
         resp.status_code = 200
         return resp
@@ -97,7 +94,6 @@ async def test_poll_until_live_success():
 @pytest.mark.asyncio
 async def test_poll_until_live_timeout():
     """poll_until_live should return False after timeout when health endpoint is down."""
-
     from orchestrator.utils.render import poll_until_live
 
     async def mock_get(url, **kwargs):

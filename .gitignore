@@ -1,6 +1,10 @@
-# Environment
+# Environment — NEVER commit credentials
 .env
 *.env.local
+
+# Project output — built projects live outside DevFlow
+devflow_projects/
+_captures/
 
 # Python
 __pycache__/
@@ -69,13 +73,11 @@ desktop.ini
 *.swp
 *.swo
 
-# DevFlow runtime
-devflow_projects/
-_captures/
+# Media
 *.webm
 *.png
 
-# Secrets (extra safety)
+# Secrets
 secrets/
 *.pem
 *.key
