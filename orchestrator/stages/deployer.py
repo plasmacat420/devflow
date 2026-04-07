@@ -1,4 +1,4 @@
-"""Stage 5 — Deployer: pushes to GitHub and deploys to Render."""
+"""Stage 5 — Deployer: pushes to GitHub and deploys to Render. Uses gh CLI throughout."""
 
 from pathlib import Path
 
@@ -16,13 +16,15 @@ async def deploy_project(
     topics: list[str],
     secrets: dict,
     render_api_key: str,
-    github_token: str,
     log_callback,
     github_username: str = "plasmacat420",
+    # github_token kept for backwards compat but not used — gh CLI handles auth
+    github_token: str = "",
 ) -> dict:
     """
-    Full deployment: GitHub repo creation + Render service + Pages.
-    Returns URLs dict.
+    Full deployment pipeline:
+      git init → gh repo create → topics → secrets → Pages → Render API
+    Returns live URLs dict.
     """
 
     async def log(msg: str):
@@ -44,14 +46,14 @@ async def deploy_project(
     await log("Setting repository topics...")
     await set_topics(project_name, topics, github_username)
 
-    # --- Secrets ---
+    # --- Repo secrets (Render key, etc.) ---
     if secrets:
         await log(f"Setting {len(secrets)} repository secrets...")
         await set_secrets(project_name, secrets, github_username)
 
-    # --- GitHub Pages ---
+    # --- GitHub Pages via gh api CLI ---
     await log("Enabling GitHub Pages...")
-    await enable_pages(project_name, github_token, github_username)
+    await enable_pages(project_name, username=github_username)
 
     # --- Render deploy ---
     await log("Deploying to Render...")
@@ -62,22 +64,20 @@ async def deploy_project(
         log=log,
     )
 
-    all_live = render_info.get("live", False)
-
     urls = {
         "github_url": github_url,
         "pages_url": pages_url,
         "render_url": render_url,
         "docker_url": f"ghcr.io/{github_username}/{project_name}:latest",
-        "all_live": all_live,
+        "all_live": render_info.get("live", False),
     }
 
-    await log(f"Deployment complete. GitHub: {github_url}")
+    await log(f"Deployed. GitHub: {github_url} | Render: {render_url}")
     return urls
 
 
 async def _git_init_and_commit(project_dir: Path):
-    """Initialise git, stage all files, and create first commit."""
+    """Initialise git, stage all files, and create the first commit."""
     for cmd in [
         ["git", "init"],
         ["git", "add", "."],
@@ -94,7 +94,7 @@ async def _deploy_to_render(
     render_api_key: str,
     log,
 ) -> dict:
-    """Create Render service and poll until live."""
+    """Create Render web service and poll until live."""
     client = RenderClient(render_api_key)
 
     try:
@@ -105,7 +105,6 @@ async def _deploy_to_render(
         await log("Waiting for Render deploy (up to 5 min)...")
         live = await client.wait_for_deploy(service["id"], timeout=300)
         if not live:
-            # Try HTTP health check as fallback
             live = await poll_until_live(service["url"], timeout=120)
 
         return {"url": service["url"], "id": service["id"], "live": live}

@@ -246,7 +246,6 @@ class DevFlowPipeline:
             topics=topics,
             secrets=secrets,
             render_api_key=self.config.RENDER_API_KEY,
-            github_token=self.config.GITHUB_TOKEN or "",
             log_callback=lambda msg: self._log_and_broadcast(run, msg),
             github_username=self.config.GITHUB_USERNAME,
         )
