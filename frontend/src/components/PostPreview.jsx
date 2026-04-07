@@ -1,37 +1,32 @@
 import { useState } from 'react'
-import { Check, X, Edit3, Loader2 } from 'lucide-react'
+import { Copy, Check, X, Edit3, ExternalLink } from 'lucide-react'
 import { api } from '../api/client.js'
 
-export default function PostPreview({ post, onApproved, onDiscarded }) {
+export default function PostPreview({ post, onDiscarded }) {
   const [text, setText] = useState(post.post_text || '')
   const [hashtags, setHashtags] = useState(post.hashtags || [])
   const [editing, setEditing] = useState(false)
-  const [approving, setApproving] = useState(false)
-  const [error, setError] = useState(null)
+  const [copied, setCopied] = useState(false)
 
-  const charCount = text.length + hashtags.map((h) => `#${h}`).join(' ').length + 2
+  const fullText = hashtags.length
+    ? `${text}\n\n${hashtags.map((h) => `#${h.lstrip?.('#') ?? h}`).join(' ')}`
+    : text
+
+  const charCount = fullText.length
 
   async function handleSave() {
     await api.updatePost(post.id, { post_text: text, hashtags })
     setEditing(false)
   }
 
-  async function handleApprove() {
-    setApproving(true)
-    setError(null)
-    try {
-      if (editing) await handleSave()
-      const result = await api.approvePost(post.id)
-      if (result.success) {
-        onApproved?.(result)
-      } else {
-        setError(result.error || 'Posting failed')
-      }
-    } catch (err) {
-      setError(err.message)
-    } finally {
-      setApproving(false)
-    }
+  async function handleCopyAndOpen() {
+    await navigator.clipboard.writeText(fullText)
+    setCopied(true)
+    setTimeout(() => setCopied(false), 3000)
+    // Mark as approved in DB
+    await api.approvePost(post.id).catch(() => {})
+    // Open LinkedIn in new tab
+    window.open('https://www.linkedin.com/feed/', '_blank')
   }
 
   async function handleDiscard() {
@@ -111,7 +106,7 @@ export default function PostPreview({ post, onApproved, onDiscarded }) {
               key={tag}
               className="flex items-center gap-1 bg-violet-500/10 text-violet-400 text-xs px-2 py-0.5 rounded-full"
             >
-              #{tag}
+              #{tag.replace(/^#/, '')}
               <button onClick={() => removeHashtag(tag)} className="hover:text-red-400 transition-colors">
                 <X size={10} />
               </button>
@@ -129,22 +124,16 @@ export default function PostPreview({ post, onApproved, onDiscarded }) {
         )}
       </div>
 
-      {/* Error */}
-      {error && (
-        <div className="bg-red-500/10 border border-red-500/30 rounded-lg p-3 text-sm text-red-400">
-          {error}
-        </div>
-      )}
-
       {/* Actions */}
       <div className="flex items-center gap-3 pt-2">
         <button
-          onClick={handleApprove}
-          disabled={approving}
-          className="btn-primary flex items-center gap-2 bg-emerald-600 hover:bg-emerald-500 shadow-emerald-500/25"
+          onClick={handleCopyAndOpen}
+          className="btn-primary flex items-center gap-2 bg-violet-600 hover:bg-violet-500"
         >
-          {approving ? <Loader2 size={16} className="animate-spin" /> : <Check size={16} />}
-          Approve & Post
+          {copied
+            ? <><Check size={16} className="text-emerald-300" /> Copied! Opening LinkedIn...</>
+            : <><Copy size={16} /> Copy & Open LinkedIn</>
+          }
         </button>
         {editing && (
           <button onClick={handleSave} className="btn-secondary text-sm">
@@ -159,6 +148,12 @@ export default function PostPreview({ post, onApproved, onDiscarded }) {
           Discard
         </button>
       </div>
+
+      {copied && (
+        <p className="text-xs text-emerald-400 text-center">
+          Post copied to clipboard — paste it into LinkedIn and hit Post!
+        </p>
+      )}
     </div>
   )
 }

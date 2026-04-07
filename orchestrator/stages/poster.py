@@ -23,6 +23,7 @@ async def generate_post(
     live_urls: dict,
     screenshot_path: str | None,
     client: AsyncOpenAI,
+    model: str = "llama-3.3-70b-versatile",
 ) -> dict:
     """
     Generate LinkedIn post copy using GPT-4o.
@@ -34,7 +35,7 @@ async def generate_post(
     logger.info(f"Generating LinkedIn post for {project_spec.get('name', 'unknown')}")
 
     response = await client.chat.completions.create(
-        model="gpt-4o",
+        model=model,
         messages=[
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},

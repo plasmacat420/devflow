@@ -6,8 +6,11 @@ from pydantic_settings import BaseSettings
 
 
 class Settings(BaseSettings):
-    # LLM
+    # LLM — Groq (primary) or OpenAI fallback
+    GROQ_API_KEY: str = ""
     OPENAI_API_KEY: str = ""
+    LLM_PROVIDER: str = "groq"          # "groq" | "openai"
+    LLM_MODEL: str = "llama-3.3-70b-versatile"
 
     # GitHub
     GITHUB_TOKEN: str = ""
@@ -15,7 +18,7 @@ class Settings(BaseSettings):
     # Render
     RENDER_API_KEY: str = ""
 
-    # LinkedIn
+    # LinkedIn — not used; user posts manually via copy-to-clipboard
     LINKEDIN_EMAIL: str = ""
     LINKEDIN_PASSWORD: str = ""
 

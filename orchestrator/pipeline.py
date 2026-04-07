@@ -60,12 +60,23 @@ class PipelineRun:
         }
 
 
+def _make_llm_client(config) -> AsyncOpenAI:
+    """Create an OpenAI-compatible client for Groq or OpenAI."""
+    if config.LLM_PROVIDER == "groq" and config.GROQ_API_KEY:
+        return AsyncOpenAI(
+            api_key=config.GROQ_API_KEY,
+            base_url="https://api.groq.com/openai/v1",
+        )
+    return AsyncOpenAI(api_key=config.OPENAI_API_KEY)
+
+
 class DevFlowPipeline:
     def __init__(self, config, db, broadcast_fn):
         self.config = config
         self.db = db
         self.broadcast = broadcast_fn
-        self._openai = AsyncOpenAI(api_key=config.OPENAI_API_KEY)
+        self._openai = _make_llm_client(config)
+        logger.info(f"LLM: {config.LLM_PROVIDER} / {config.LLM_MODEL}")
 
     async def run(self, run_id: str, custom_project: dict | None = None):
         """
@@ -120,6 +131,7 @@ class DevFlowPipeline:
             client=self._openai,
             log_callback=lambda msg: self._log_and_broadcast(run, msg),
             github_token=self.config.GITHUB_TOKEN or None,
+            model=self.config.LLM_MODEL,
         )
         run.project_spec = spec
         run.project_name = spec["name"]
@@ -265,6 +277,7 @@ class DevFlowPipeline:
             live_urls=run.live_urls,
             screenshot_path=screenshot_path,
             client=self._openai,
+            model=self.config.LLM_MODEL,
         )
         post["run_id"] = run.id
         post_id = await save_post_draft(post, self.db)

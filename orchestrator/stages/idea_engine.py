@@ -17,6 +17,7 @@ async def pick_next_project(
     client: AsyncOpenAI,
     log_callback=None,
     github_token: str | None = None,
+    model: str = "llama-3.3-70b-versatile",
 ) -> dict:
     """
     1. Scan market signals
@@ -35,12 +36,12 @@ async def pick_next_project(
             f"{len(signals['hn_posts'])} HN posts"
         )
 
-    spec = await _generate_project_spec(client, signals)
+    spec = await _generate_project_spec(client, signals, model=model)
 
     if log_callback:
         await log_callback(f"Selected project: {spec.get('title', spec.get('name', '?'))}")
 
-    prompt = await _generate_claude_code_prompt(client, spec)
+    prompt = await _generate_claude_code_prompt(client, spec, model=model)
     spec["claude_code_prompt"] = prompt
 
     return spec
@@ -119,7 +120,7 @@ async def _gather_market_signals(github_token: str | None = None) -> dict:
     return signals
 
 
-async def _generate_project_spec(client: AsyncOpenAI, signals: dict) -> dict:
+async def _generate_project_spec(client: AsyncOpenAI, signals: dict, model: str = "llama-3.3-70b-versatile") -> dict:
     """Use GPT-4o to pick the best next project."""
     existing_names = [p["name"] for p in OWNER["existing_projects"]]
 
@@ -163,7 +164,7 @@ Return ONLY a JSON object:
 }}"""
 
     response = await client.chat.completions.create(
-        model="gpt-4o",
+        model=model,
         messages=[{"role": "user", "content": prompt}],
         response_format={"type": "json_object"},
         temperature=0.7,
@@ -174,7 +175,7 @@ Return ONLY a JSON object:
     return spec
 
 
-async def _generate_claude_code_prompt(client: AsyncOpenAI, spec: dict) -> str:
+async def _generate_claude_code_prompt(client: AsyncOpenAI, spec: dict, model: str = "llama-3.3-70b-versatile") -> str:
     """Generate a complete, self-contained Claude Code prompt."""
     project_name = spec["name"]
 
@@ -219,7 +220,7 @@ The prompt must include:
 Make the prompt comprehensive. This will be executed autonomously by Claude Code."""
 
     response = await client.chat.completions.create(
-        model="gpt-4o",
+        model=model,
         messages=[
             {"role": "system", "content": system},
             {"role": "user", "content": user},

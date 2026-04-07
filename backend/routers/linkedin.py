@@ -5,7 +5,6 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException
 from loguru import logger
 
-from backend.config import settings
 from backend.database import Database
 from backend.models import ApprovePostResponse, LinkedInPostSummary, UpdatePostRequest
 
@@ -75,53 +74,19 @@ async def update_post(
 @router.post("/posts/{post_id}/approve", response_model=ApprovePostResponse)
 async def approve_post(post_id: str, db: Database = Depends(get_db)):
     """
-    Approve a pending post — triggers actual LinkedIn posting.
-    Returns success status and post URL if available.
+    Mark post as approved (user copies text and posts manually on LinkedIn).
+    No credentials required — the frontend handles copy-to-clipboard.
     """
     post = await db.get_linkedin_post(post_id)
     if not post:
         raise HTTPException(status_code=404, detail="Post not found")
 
-    if post.get("status") not in ("pending_approval", "failed"):
-        raise HTTPException(
-            status_code=400,
-            detail=f"Post is in status '{post.get('status')}' — cannot approve",
-        )
-
-    # Mark as approved
     now = datetime.now(timezone.utc).isoformat()
-    await db.update_linkedin_post(post_id, {"status": "approved", "approved_at": now})
-
-    # Attempt to post
-    credentials = {
-        "email": settings.LINKEDIN_EMAIL,
-        "password": settings.LINKEDIN_PASSWORD,
-    }
-
-    from orchestrator.stages.poster import publish_post
-
-    result = await publish_post(post, credentials)
-
-    if result["success"]:
-        await db.update_linkedin_post(
-            post_id,
-            {
-                "status": "posted",
-                "posted_at": datetime.now(timezone.utc).isoformat(),
-                "post_url": result.get("post_url", ""),
-            },
-        )
-        logger.info(f"LinkedIn post {post_id} published via {result.get('method')}")
-    else:
-        await db.update_linkedin_post(post_id, {"status": "failed"})
-        logger.error(f"LinkedIn post {post_id} failed: {result.get('error')}")
-
-    return ApprovePostResponse(
-        success=result["success"],
-        method=result.get("method"),
-        post_url=result.get("post_url"),
-        error=result.get("error"),
+    await db.update_linkedin_post(
+        post_id, {"status": "approved", "approved_at": now}
     )
+    logger.info(f"Post {post_id} marked approved — user will post manually")
+    return ApprovePostResponse(success=True, method="manual")
 
 
 @router.post("/posts/{post_id}/discard")
